@@ -1,0 +1,12 @@
+[project]
+name = "whatsapp-mcp-server"
+version = "1.0.0"
+description = "Model Context Protocol server for WhatsApp messaging and Cloud API Calling (multi-tenant)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.1",
+    "mcp[cli]>=1.27.0",
+    "requests>=2.34.0",
+    "python-dotenv>=1.0.1",
+]

@@ -1,0 +1,65 @@
+# WhatsApp MCP — Docker Compose
+#
+# Quickstart (no tunnel, local-only):
+#   docker compose up
+#
+# With a public tunnel (Cloudflare Quick Tunnel, no account needed):
+#   docker compose --profile tunnel up
+#
+# Notes:
+# - The MCP server (Python) is NOT in compose. Claude Desktop launches it via
+#   stdio (it isn't a long-running process). Compose runs only the bridge
+#   plus the optional tunnel sidecar.
+# - SQLite data persists in the named volume `whatsapp_store`. Use
+#   `docker compose down` (without -v) to stop without wiping state.
+# - .env is sourced automatically by Docker Compose if present.
+
+services:
+  whatsapp-bridge:
+    container_name: whatsapp-bridge
+    build:
+      context: ./whatsapp-bridge
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${WHATSAPP_BRIDGE_PORT:-8080}:8080"
+    environment:
+      # Admin panel auth — change these in .env before going public.
+      ADMIN_USER: "${ADMIN_USER:-admin}"
+      ADMIN_PASS: "${ADMIN_PASS:-changeme}"
+      # Optional seed values for the 'default' tenant (only used on first boot
+      # when the tenants table is empty).
+      WHATSAPP_PHONE_NUMBER_ID: "${WHATSAPP_PHONE_NUMBER_ID:-}"
+      WHATSAPP_ACCESS_TOKEN: "${WHATSAPP_ACCESS_TOKEN:-}"
+      WHATSAPP_APP_SECRET: "${WHATSAPP_APP_SECRET:-}"
+      WHATSAPP_WEBHOOK_VERIFY_TOKEN: "${WHATSAPP_WEBHOOK_VERIFY_TOKEN:-}"
+      WHATSAPP_GRAPH_API_VERSION: "${WHATSAPP_GRAPH_API_VERSION:-v22.0}"
+      WHATSAPP_TUNNEL_METRICS_URL: "${WHATSAPP_TUNNEL_METRICS_URL:-http://cloudflared:2000}"
+    volumes:
+      - whatsapp_store:/home/app/store
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/api/calls"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: whatsapp-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --metrics
+      - "0.0.0.0:2000"
+      - --url
+      - "http://whatsapp-bridge:8080"
+    depends_on:
+      whatsapp-bridge:
+        condition: service_started
+
+volumes:
+  whatsapp_store:
+    name: whatsapp_store

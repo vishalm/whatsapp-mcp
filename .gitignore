@@ -1,0 +1,13 @@
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+.env
+.env.local
+.env.*.local
+claude_desktop_config.json
+whatsapp.log
+whatsapp-bridge/store/
+__pycache__/
+*.pyc
+.venv/

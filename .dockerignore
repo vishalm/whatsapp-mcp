@@ -1,0 +1,16 @@
+.git
+.env
+.env.local
+.venv
+__pycache__
+*.pyc
+whatsapp-bridge/store
+whatsapp-mcp-server
+node_modules
+*.log
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+example-use.png
+README.md
