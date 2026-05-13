@@ -466,6 +466,14 @@ func upsertCall(db *sql.DB, tenantID int64, phoneNumberID string, c callItem) er
 	if c.Event == "connect" || strings.EqualFold(c.Status, "accepted") {
 		connectedAt = parseEpoch(c.Timestamp)
 	}
+
+	// Record billing for the call when it terminates. Idempotent: usage is
+	// keyed by call_id+service, so duplicate terminate events don't double-charge.
+	if c.Event == "terminate" || strings.EqualFold(c.Status, "completed") || strings.EqualFold(c.Status, "terminated") {
+		if c.Duration > 0 && tenantID > 0 {
+			recordCallUsageOnce(db, tenantID, c.ID, c.Duration)
+		}
+	}
 	var errCode, errTitle, errDetail string
 	if len(c.Errors) > 0 {
 		errCode = fmt.Sprintf("%d", c.Errors[0].Code)
@@ -851,6 +859,24 @@ type CallPermissionRow struct {
 	Status              string `json:"status"`
 	ExpirationTimestamp string `json:"expiration_timestamp,omitempty"`
 	LastUpdated         string `json:"last_updated,omitempty"`
+}
+
+// recordCallUsageOnce books a whatsapp_call_minute usage record for a
+// completed call, but only if we haven't booked one for this call_id yet.
+// Prevents double-charge from duplicate webhook deliveries.
+func recordCallUsageOnce(db *sql.DB, tenantID int64, callID string, durationSeconds int64) {
+	if callID == "" || durationSeconds <= 0 {
+		return
+	}
+	var existing int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM usage_ledger WHERE reference = ? AND service = 'whatsapp_call_minute'`, "call:"+callID).Scan(&existing)
+	if existing > 0 {
+		return
+	}
+	minutes := float64(durationSeconds) / 60.0
+	if _, _, err := RecordUsage(db, tenantID, "whatsapp_call_minute", minutes, "minute", "call:"+callID); err != nil {
+		fmt.Printf("billing: failed to record call usage for %s: %v\n", callID, err)
+	}
 }
 
 func listCallPermissionsHandler(w http.ResponseWriter, r *http.Request, db *sql.DB) {

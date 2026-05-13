@@ -209,6 +209,77 @@ def get_call_events(call_id: str) -> list[dict[str, Any]]:
         raise cloud_api.CloudAPIError(f"Could not reach bridge for call events: {e}") from e
 
 
+# ---------- Wallet / billing ----------
+
+ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "changeme")
+
+
+def _admin_auth() -> tuple[str, str]:
+    return (ADMIN_USER, ADMIN_PASS)
+
+
+def record_usage(tenant_slug: str, service: str, units: float,
+                 unit_label: str = "", reference: str = "") -> dict[str, Any]:
+    """Tell the bridge to record a metered usage event and debit the tenant wallet.
+
+    Called from the messaging path (1 message = 1 unit of whatsapp_text_message)
+    and from the Realtime AI adapter (every N seconds of AI talk time).
+    Failures are non-fatal — they're logged but don't block the user's action.
+    """
+    try:
+        resp = requests.post(
+            f"{BRIDGE_URL}/admin/api/usage",
+            auth=_admin_auth(),
+            json={
+                "tenant_slug": tenant_slug,
+                "service": service,
+                "units": units,
+                "unit_label": unit_label,
+                "reference": reference,
+            },
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        return {"ok": False, "error": f"HTTP {resp.status_code}", "body": resp.text}
+    except requests.RequestException as e:
+        return {"ok": False, "error": str(e)}
+
+
+def get_wallet(tenant: Optional[str] = None) -> dict[str, Any]:
+    """Fetch wallet snapshot (balance + usage rollups) for a tenant."""
+    slug = (tenant or os.environ.get("WHATSAPP_DEFAULT_TENANT", "default")).strip().lower()
+    resp = requests.get(f"{BRIDGE_URL}/admin/api/tenants/{slug}/wallet", auth=_admin_auth(), timeout=10)
+    if resp.status_code == 200:
+        return resp.json()
+    raise cloud_api.CloudAPIError(f"Wallet fetch failed [{resp.status_code}]: {resp.text}", resp.status_code)
+
+
+def top_up_wallet(amount_cents: int, memo: str = "MCP-initiated top-up",
+                  tenant: Optional[str] = None) -> dict[str, Any]:
+    """Add credit to a tenant's wallet (admin-auth only). Returns new balance."""
+    slug = (tenant or os.environ.get("WHATSAPP_DEFAULT_TENANT", "default")).strip().lower()
+    resp = requests.post(
+        f"{BRIDGE_URL}/admin/api/tenants/{slug}/wallet/top-up",
+        auth=_admin_auth(),
+        json={"amount_cents": int(amount_cents), "memo": memo},
+        timeout=10,
+    )
+    if resp.status_code == 200:
+        return resp.json()
+    raise cloud_api.CloudAPIError(f"Top-up failed [{resp.status_code}]: {resp.text}", resp.status_code)
+
+
+def list_wallet_transactions(tenant: Optional[str] = None) -> list[dict[str, Any]]:
+    slug = (tenant or os.environ.get("WHATSAPP_DEFAULT_TENANT", "default")).strip().lower()
+    resp = requests.get(f"{BRIDGE_URL}/admin/api/tenants/{slug}/wallet/transactions",
+                        auth=_admin_auth(), timeout=10)
+    if resp.status_code == 200:
+        return resp.json() or []
+    raise cloud_api.CloudAPIError(f"Transactions fetch failed [{resp.status_code}]: {resp.text}", resp.status_code)
+
+
 # ---------- Admin URL ----------
 
 def admin_url() -> str:

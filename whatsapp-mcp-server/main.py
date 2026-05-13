@@ -30,6 +30,7 @@ from whatsapp import (
     download_media as whatsapp_download_media,
 )
 import calling
+import realtime_adapter
 from cloud_api import CloudAPIError, TenantNotConfigured
 
 # Initialize FastMCP server
@@ -49,6 +50,17 @@ def _safe_call(fn, *args, **kwargs) -> Dict[str, Any]:
                 "status_code": e.status_code, "body": e.body}
     except Exception as e:
         return {"success": False, "error": "unexpected", "message": f"{type(e).__name__}: {e}"}
+
+
+_DEFAULT_TENANT_SLUG = os.environ.get("WHATSAPP_DEFAULT_TENANT", "default")
+
+
+def _meter_send(service: str, units: float, reference: str = "") -> None:
+    """Record metered usage. Non-fatal — never raise into the caller."""
+    try:
+        calling.record_usage(_DEFAULT_TENANT_SLUG, service, units, "message", reference)
+    except Exception:
+        pass
 
 @mcp.tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:
@@ -210,6 +222,8 @@ def send_message(
     
     # Call the whatsapp_send_message function with the unified recipient parameter
     success, status_message = whatsapp_send_message(recipient, message)
+    if success:
+        _meter_send("whatsapp_text_message", 1, f"msg:{recipient}")
     return {
         "success": success,
         "message": status_message
@@ -230,6 +244,8 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     
     # Call the whatsapp_send_file function
     success, status_message = whatsapp_send_file(recipient, media_path)
+    if success:
+        _meter_send("whatsapp_text_message", 1, f"file:{recipient}")
     return {
         "success": success,
         "message": status_message
@@ -248,6 +264,8 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         A dictionary containing success status and a status message
     """
     success, status_message = whatsapp_audio_voice_message(recipient, media_path)
+    if success:
+        _meter_send("whatsapp_text_message", 1, f"audio:{recipient}")
     return {
         "success": success,
         "message": status_message
@@ -459,6 +477,93 @@ def get_call(call_id: str) -> Dict[str, Any]:
 def get_call_events(call_id: str) -> Dict[str, Any]:
     """Get the chronological list of webhook events received for a call."""
     return _safe_call(calling.get_call_events, call_id)
+
+
+# ============================================================================
+# Wallet + billing — super easy prepaid model
+# ============================================================================
+# One balance per tenant, in cents. Top up in bundles ($10 / $25 / $100).
+# Every metered event (a sent message, a call minute, an AI agent minute)
+# debits the wallet automatically. Full ledger visible to humans in /admin.
+
+
+@mcp.tool()
+def get_wallet(tenant: Optional[str] = None) -> Dict[str, Any]:
+    """Get the current wallet balance and usage rollup for a tenant.
+
+    Returns:
+        balance_cents + balance_display, plus usage_today and usage_30d
+        broken down by service (whatsapp_text_message, whatsapp_call_minute,
+        openai_realtime_minute). Also returns coverage_estimate: how many
+        more units of each service the current balance buys.
+
+    Args:
+        tenant: Tenant slug; defaults to WHATSAPP_DEFAULT_TENANT.
+    """
+    return _safe_call(calling.get_wallet, tenant)
+
+
+@mcp.tool()
+def top_up_wallet(amount_cents: int, memo: str = "MCP-initiated top-up",
+                  tenant: Optional[str] = None) -> Dict[str, Any]:
+    """Add credit to a tenant's wallet. Returns new balance.
+
+    Args:
+        amount_cents: Credit amount in cents (e.g. 1000 = $10).
+        memo: Optional memo recorded with the transaction.
+        tenant: Tenant slug; defaults to WHATSAPP_DEFAULT_TENANT.
+    """
+    return _safe_call(calling.top_up_wallet, amount_cents, memo, tenant=tenant)
+
+
+@mcp.tool()
+def list_wallet_transactions(tenant: Optional[str] = None) -> Dict[str, Any]:
+    """List the most recent wallet transactions for a tenant (last 200)."""
+    return _safe_call(calling.list_wallet_transactions, tenant)
+
+
+# ============================================================================
+# AI voice agent — OpenAI Realtime API adapter
+# ============================================================================
+# Bridges WhatsApp Cloud API calls to an AI voice agent. Requires a media
+# gateway (e.g. FreeSWITCH bridge) listening at WHATSAPP_MEDIA_BRIDGE_URL —
+# the adapter forwards the control message there. Set OPENAI_API_KEY to enable.
+
+
+@mcp.tool()
+def answer_with_ai_agent(
+    call_id: str,
+    system_prompt: str,
+    voice: str = "alloy",
+    model: Optional[str] = None,
+    tenant: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Route an inbound call's audio through OpenAI Realtime API.
+
+    Args:
+        call_id: The Cloud API call ID from a 'call_connect' webhook event.
+        system_prompt: The AI agent's persona and instructions.
+        voice: OpenAI Realtime voice (alloy / echo / fable / onyx / nova / shimmer).
+        model: Realtime model override (defaults to OPENAI_REALTIME_MODEL env).
+        tenant: Tenant slug; defaults to WHATSAPP_DEFAULT_TENANT.
+
+    Returns: a dict with mode='preview' if no media bridge is configured
+    (the adapter records intent but no audio flows). With WHATSAPP_MEDIA_BRIDGE_URL
+    set, it forwards the session to your media gateway.
+
+    Cost: usage is recorded under 'openai_realtime_minute' as audio flows.
+    """
+    return _safe_call(realtime_adapter.answer_with_ai_agent,
+                      call_id, system_prompt, voice, model, tenant)
+
+
+@mcp.tool()
+def get_ai_session(call_id: str) -> Dict[str, Any]:
+    """Get the status of an AI agent session for a call (if any)."""
+    s = realtime_adapter.session_for(call_id)
+    if not s:
+        return {"success": True, "data": None, "message": "No active AI session for that call"}
+    return {"success": True, "data": s}
 
 
 if __name__ == "__main__":

@@ -234,6 +234,76 @@ func RegisterAdminRoutes(db *sql.DB) {
 		writeJSON(w, http.StatusOK, buildMCPSnippet())
 	})
 
+	http.HandleFunc("/admin/api/ops", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r, auth) {
+			return
+		}
+		writeJSON(w, http.StatusOK, computeOps(db))
+	})
+
+	// Usage recording endpoint used by the Python MCP server. Admin-auth so
+	// it can't be called by random internet traffic if the bridge is exposed.
+	http.HandleFunc("/admin/api/usage", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r, auth) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			TenantSlug string  `json:"tenant_slug"`
+			Service    string  `json:"service"`
+			Units      float64 `json:"units"`
+			UnitLabel  string  `json:"unit_label"`
+			Reference  string  `json:"reference"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if body.TenantSlug == "" || body.Service == "" || body.Units <= 0 {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": false, "message": "tenant_slug, service, units (>0) required"})
+			return
+		}
+		t, err := LookupTenantBySlug(db, body.TenantSlug)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if t == nil {
+			http.Error(w, "Tenant not found", http.StatusNotFound)
+			return
+		}
+		cost, balance, err := RecordUsage(db, t.ID, body.Service, body.Units, body.UnitLabel, body.Reference)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":              true,
+			"cost_cents":      cost,
+			"balance_cents":   balance,
+			"balance_display": formatMoney(balance, "USD"),
+		})
+	})
+
+	// Wallet + rate-card endpoints. Per-tenant variants use the slug parser
+	// already wired below under /admin/api/tenants/{slug}/...
+	http.HandleFunc("/admin/api/rate-card", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r, auth) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			handleRateCardGet(w, r, db, "")
+		case http.MethodPut:
+			handleRateCardPut(w, r, db, "")
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
 	http.HandleFunc("/admin/api/_meta", func(w http.ResponseWriter, r *http.Request) {
 		if !requireAuth(w, r, auth) {
 			return
@@ -303,6 +373,45 @@ func RegisterAdminRoutes(db *sql.DB) {
 				return
 			}
 			handleProbeToken(w, r, db, slug)
+			return
+		}
+
+		if len(parts) == 2 && parts[1] == "wallet" {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			handleWalletGet(w, r, db, slug)
+			return
+		}
+
+		if len(parts) == 2 && parts[1] == "wallet/top-up" {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			handleWalletTopUp(w, r, db, slug)
+			return
+		}
+
+		if len(parts) == 2 && parts[1] == "wallet/transactions" {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			handleWalletTransactions(w, r, db, slug)
+			return
+		}
+
+		if len(parts) == 2 && parts[1] == "rate-card" {
+			switch r.Method {
+			case http.MethodGet:
+				handleRateCardGet(w, r, db, slug)
+			case http.MethodPut:
+				handleRateCardPut(w, r, db, slug)
+			default:
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			}
 			return
 		}
 
@@ -1029,6 +1138,32 @@ const adminHTML = `<!doctype html>
     white-space: pre-wrap; word-break: break-all; position: relative; }
   .codeblock .copy { position: absolute; top: 6px; right: 6px; background: var(--panel2); color: var(--text);
     border: 1px solid var(--line); border-radius: 4px; font-size: 11px; padding: 2px 8px; cursor: pointer; }
+  .ops-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  @media (max-width: 800px) { .ops-stats { grid-template-columns: repeat(2, 1fr); } }
+  .ops-stat { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  .ops-stat .num { font-size: 22px; font-weight: 700; }
+  .ops-stat .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 4px; }
+  .wallet-row { display: flex; align-items: center; gap: 16px; padding: 12px; border-radius: 8px; background: var(--bg); margin-bottom: 8px; }
+  .wallet-row .who { flex: 1; }
+  .wallet-row .who .name { font-weight: 600; }
+  .wallet-row .who .slug { color: var(--muted); font-size: 11px; }
+  .wallet-row .bal { font-size: 22px; font-weight: 700; }
+  .wallet-row .bal.low { color: var(--danger); }
+  .wallet-row .bal.ok { color: var(--accent); }
+  .wallet-row .actions { display: flex; gap: 6px; }
+  .bundle-row { display: flex; gap: 8px; margin-top: 8px; }
+  .bundle-btn { flex: 1; padding: 14px; text-align: center; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--bg); cursor: pointer; color: var(--text); font-family: inherit; }
+  .bundle-btn:hover { border-color: var(--accent); }
+  .bundle-btn.highlight { border-color: var(--accent); background: rgba(37,211,102,0.08); }
+  .bundle-btn .amt { font-size: 20px; font-weight: 700; }
+  .bundle-btn .est { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .usage-bar { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+  .usage-bar .row { display: flex; justify-content: space-between; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; align-items: center; justify-content: center; z-index: 60; }
+  .modal-bg.show { display: flex; }
+  .modal { background: var(--panel); border-radius: 12px; padding: 20px; width: 460px; max-width: 92%; border: 1px solid var(--line); }
+  .modal h3 { margin-top: 0; }
 </style>
 </head>
 <body>
@@ -1063,6 +1198,20 @@ const adminHTML = `<!doctype html>
       <summary>Manual: paste this into <code id="mcpPath">claude_desktop_config.json</code></summary>
       <div id="mcpJsonWrap" style="margin-top:8px;"></div>
     </details>
+  </div>
+
+  <div class="panel-card" id="opsCard">
+    <h3>Operations</h3>
+    <p class="muted">Live snapshot. Auto-refreshes every 6 seconds.</p>
+    <div id="opsStats" class="ops-stats"></div>
+    <h4 style="margin-top:16px; margin-bottom:6px; font-size:13px; color:var(--muted);">Recent webhook events</h4>
+    <ul class="doctor-list" id="opsEvents"><li class="ok"><span class="lvl">...</span><div class="body"><div class="ttl">Loading...</div></div></li></ul>
+  </div>
+
+  <div class="panel-card" id="walletCard">
+    <h3>Wallet &amp; usage</h3>
+    <p class="muted">One balance per tenant. Spending is metered per message and per call minute. Top up in bundles &mdash; no monthly commitment.</p>
+    <div id="walletList"></div>
   </div>
 
   <div class="panel-card">
@@ -1199,6 +1348,26 @@ const adminHTML = `<!doctype html>
 </aside>
 
 <div class="toast" id="toast"></div>
+
+<div class="modal-bg" id="topUpModal">
+  <div class="modal">
+    <h3 id="topUpTitle">Top up wallet</h3>
+    <p class="muted" id="topUpSub">Pick a bundle to add credit to this tenant. Manual credit today &mdash; Stripe / Razorpay integration drops in behind the same flow.</p>
+    <div class="bundle-row" id="bundleRow"></div>
+    <details style="margin-top:10px;">
+      <summary>Custom amount</summary>
+      <label style="margin-top:8px;">
+        <span class="lbl">Amount (cents)</span>
+        <input type="number" id="customAmountCents" min="100" step="100" placeholder="e.g. 5000 for $50">
+      </label>
+      <button class="btn secondary" id="customTopUpBtn" type="button" style="margin-top:6px;">Top up custom amount</button>
+    </details>
+    <div id="topUpResult" style="margin-top:10px;"></div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+      <button class="btn ghost" id="closeTopUpBtn" type="button">Close</button>
+    </div>
+  </div>
+</div>
 
 <script>
 (function() {
@@ -1619,9 +1788,176 @@ const adminHTML = `<!doctype html>
     } catch (e) {}
   }
 
+  // ---------- Operations dashboard ----------
+  async function refreshOps() {
+    try {
+      const res = await fetch('/admin/api/ops');
+      if (!res.ok) return;
+      const o = await res.json();
+      document.getElementById('opsStats').innerHTML =
+        '<div class="ops-stat"><div class="lbl">Active calls</div><div class="num">' + (o.active_calls || 0) + '</div></div>' +
+        '<div class="ops-stat"><div class="lbl">Calls today</div><div class="num">' + (o.calls_today || 0) + '</div></div>' +
+        '<div class="ops-stat"><div class="lbl">Minutes today</div><div class="num">' + (o.minutes_today || 0).toFixed(1) + '</div></div>' +
+        '<div class="ops-stat"><div class="lbl">Cost today</div><div class="num">' + escapeHtml(o.cost_today_display || '$0.00') + '</div></div>';
+      const events = o.recent_events || [];
+      const eventsList = document.getElementById('opsEvents');
+      if (!events.length) {
+        eventsList.innerHTML = '<li class="ok"><span class="lvl">idle</span><div class="body"><div class="ttl">No webhook events yet</div><div class="hint">Place or receive a call to see them stream here.</div></div></li>';
+        return;
+      }
+      eventsList.innerHTML = events.map(e => {
+        const kind = (e.event_type === 'terminate' || e.event_type === 'connect') ? 'ok' :
+                     (e.event_type === 'permission_update') ? 'warn' : 'ok';
+        return '<li class="' + kind + '"><span class="lvl">' + escapeHtml(e.event_type || '?') + '</span>' +
+          '<div class="body"><div class="ttl">' + escapeHtml(e.tenant_slug || '(no tenant)') +
+          ' &middot; ' + escapeHtml(e.call_id || '') + (e.status ? ' &middot; ' + escapeHtml(e.status) : '') + '</div>' +
+          '<div class="hint">' + escapeHtml(e.received_at || '') + '</div></div></li>';
+      }).join('');
+    } catch (e) {}
+  }
+  setInterval(refreshOps, 6000);
+
+  // ---------- Wallet card (per-tenant) ----------
+  function balanceClass(cents) {
+    if (cents <= 0) return 'low';
+    if (cents < 500) return 'low';
+    return 'ok';
+  }
+  function fmtMoney(cents) {
+    const sign = cents < 0 ? '-' : '';
+    const c = Math.abs(cents | 0);
+    return sign + '$' + (Math.floor(c / 100)) + '.' + ('0' + (c % 100)).slice(-2);
+  }
+  let topUpTargetSlug = '';
+  let cachedBundles = null;
+  async function fetchBundles() {
+    if (cachedBundles) return cachedBundles;
+    try {
+      const res = await fetch('/admin/api/rate-card');
+      if (!res.ok) return [];
+      const data = await res.json();
+      cachedBundles = (data.parsed && data.parsed.bundles) || [];
+      return cachedBundles;
+    } catch (e) { return []; }
+  }
+  async function refreshWallets() {
+    try {
+      const res = await fetch('/admin/api/tenants');
+      if (!res.ok) return;
+      const tenants = await res.json() || [];
+      if (!tenants.length) {
+        document.getElementById('walletList').innerHTML =
+          '<div class="muted">No tenants yet &mdash; add one above to start tracking wallet balances.</div>';
+        return;
+      }
+      const cards = [];
+      for (const t of tenants) {
+        const walletRes = await fetch(API + '/' + encodeURIComponent(t.slug) + '/wallet');
+        let snap = { balance_cents: 0, balance_display: '$0.00', usage_today: [], usage_30d: [] };
+        if (walletRes.ok) snap = await walletRes.json();
+        const cls = balanceClass(snap.balance_cents || 0);
+        const todayCost = (snap.usage_today || []).reduce((acc, u) => acc + (u.cost_cents || 0), 0);
+        const monthCost = (snap.usage_30d || []).reduce((acc, u) => acc + (u.cost_cents || 0), 0);
+        cards.push(
+          '<div class="wallet-row">' +
+          '<div class="who"><div class="name">' + escapeHtml(t.name || t.slug) + '</div>' +
+          '<div class="slug">' + escapeHtml(t.slug) + ' &middot; today: ' + fmtMoney(todayCost) + ' &middot; 30d: ' + fmtMoney(monthCost) + '</div></div>' +
+          '<div class="bal ' + cls + '">' + escapeHtml(snap.balance_display || '$0.00') + '</div>' +
+          '<div class="actions"><button class="btn" data-slug="' + escapeHtml(t.slug) + '" type="button">Top up</button></div>' +
+          '</div>'
+        );
+      }
+      document.getElementById('walletList').innerHTML = cards.join('');
+      document.querySelectorAll('#walletList button[data-slug]').forEach(b => {
+        b.addEventListener('click', () => openTopUp(b.getAttribute('data-slug')));
+      });
+    } catch (e) {}
+  }
+  async function openTopUp(slug) {
+    topUpTargetSlug = slug;
+    document.getElementById('topUpTitle').textContent = 'Top up wallet: ' + slug;
+    const bundles = await fetchBundles();
+    const row = document.getElementById('bundleRow');
+    if (!bundles.length) {
+      row.innerHTML = '<div class="muted">No bundles configured. Edit the rate card under /admin/api/rate-card.</div>';
+    } else {
+      // Compute coverage estimate per bundle: $X ≈ messages or call minutes
+      let coverage = {};
+      try {
+        const wRes = await fetch(API + '/' + encodeURIComponent(slug) + '/wallet');
+        const wData = await wRes.json();
+        // Re-query rate-card to compute coverage per bundle amount
+        const rcRes = await fetch('/admin/api/rate-card');
+        const rcData = await rcRes.json();
+        const rc = rcData && rcData.parsed;
+        if (rc) {
+          const items = rc.items || {};
+          const fee = (items.platform_fee_percent || 0) / 100;
+          row.innerHTML = bundles.map(b => {
+            const lines = [];
+            for (const k of ['whatsapp_text_message','whatsapp_call_minute','openai_realtime_minute']) {
+              if (items[k] && items[k].unit_cost_cents) {
+                const eff = items[k].unit_cost_cents * (1 + fee);
+                const n = Math.floor((b.amount_cents || 0) / eff);
+                const label = k.replace('whatsapp_','').replace('openai_','AI ').replace('_',' ');
+                lines.push(n.toLocaleString() + ' ' + label);
+              }
+            }
+            return '<button class="bundle-btn ' + (b.highlight ? 'highlight' : '') + '" type="button" data-cents="' + (b.amount_cents || 0) + '">' +
+              '<div class="amt">' + escapeHtml(b.label || ('$' + ((b.amount_cents||0)/100))) + '</div>' +
+              '<div class="est">' + lines.slice(0,3).join('<br>') + '</div></button>';
+          }).join('');
+        } else {
+          row.innerHTML = bundles.map(b =>
+            '<button class="bundle-btn ' + (b.highlight ? 'highlight' : '') + '" type="button" data-cents="' + (b.amount_cents || 0) + '">' +
+            '<div class="amt">' + escapeHtml(b.label || '') + '</div></button>').join('');
+        }
+        row.querySelectorAll('button[data-cents]').forEach(b => b.addEventListener('click', () => doTopUp(parseInt(b.getAttribute('data-cents'), 10))));
+      } catch (e) {}
+    }
+    document.getElementById('topUpResult').innerHTML = '';
+    document.getElementById('topUpModal').classList.add('show');
+  }
+  async function doTopUp(amountCents) {
+    if (!topUpTargetSlug || amountCents <= 0) return;
+    const result = document.getElementById('topUpResult');
+    result.textContent = 'Processing...';
+    try {
+      const res = await fetch(API + '/' + encodeURIComponent(topUpTargetSlug) + '/wallet/top-up', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount_cents: amountCents, memo: 'Manual admin top-up' })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        result.innerHTML = '<div class="test-result ok">New balance: <strong>' + escapeHtml(data.balance_display) + '</strong></div>';
+        refreshWallets();
+        showToast('Topped up', 'ok');
+      } else {
+        result.innerHTML = '<div class="test-result err">' + escapeHtml(data.message || 'Failed') + '</div>';
+      }
+    } catch (e) {
+      result.innerHTML = '<div class="test-result err">' + escapeHtml(e.message) + '</div>';
+    }
+  }
+  document.getElementById('customTopUpBtn').addEventListener('click', () => {
+    const v = parseInt(document.getElementById('customAmountCents').value, 10);
+    if (!v || v <= 0) { showToast('Enter a positive amount in cents', 'error'); return; }
+    doTopUp(v);
+  });
+  document.getElementById('closeTopUpBtn').addEventListener('click', () => {
+    document.getElementById('topUpModal').classList.remove('show');
+  });
+  document.getElementById('topUpModal').addEventListener('click', (ev) => {
+    if (ev.target.id === 'topUpModal') document.getElementById('topUpModal').classList.remove('show');
+  });
+  setInterval(refreshWallets, 30000);
+
   refreshStatus();
   refreshDoctor();
   refreshMCPSnippet();
+  refreshOps();
+  refreshWallets();
 
   load();
 })();

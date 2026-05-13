@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  bridge-image:
+    name: Build and push multi-arch bridge image to GHCR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract version
+        id: vers
+        run: echo "tag=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./whatsapp-bridge
+          file: ./whatsapp-bridge/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/whatsapp-mcp-bridge:latest
+            ghcr.io/${{ github.repository_owner }}/whatsapp-mcp-bridge:${{ steps.vers.outputs.tag }}
+
+  bridge-binaries:
+    name: Build bridge binaries
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - os: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            goos: darwin
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: whatsapp-bridge/go.sum
+      - name: Build
+        working-directory: whatsapp-bridge
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -trimpath -ldflags="-s -w" -o whatsapp-bridge${{ matrix.ext }} .
+      - name: Package (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        working-directory: whatsapp-bridge
+        run: |
+          tar -czf whatsapp-bridge-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz whatsapp-bridge${{ matrix.ext }}
+      - name: Package (zip)
+        if: matrix.archive == 'zip'
+        working-directory: whatsapp-bridge
+        run: |
+          7z a whatsapp-bridge-${{ matrix.goos }}-${{ matrix.goarch }}.zip whatsapp-bridge${{ matrix.ext }}
+      - name: Upload
+        uses: softprops/action-gh-release@v2
+        with:
+          files: whatsapp-bridge/whatsapp-bridge-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
+
+  release-notes:
+    name: Update release with archive list
+    needs: [bridge-image, bridge-binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Touch release notes
+        run: echo "Release artifacts published. Pull image with 'docker pull ghcr.io/${{ github.repository_owner }}/whatsapp-mcp-bridge:${GITHUB_REF#refs/tags/v}'"

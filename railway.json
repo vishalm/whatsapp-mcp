@@ -1,0 +1,15 @@
+{
+  "$schema": "https://railway.app/railway.schema.json",
+  "build": {
+    "builder": "DOCKERFILE",
+    "dockerfilePath": "whatsapp-bridge/Dockerfile",
+    "buildContext": "whatsapp-bridge"
+  },
+  "deploy": {
+    "startCommand": "/usr/local/bin/whatsapp-bridge",
+    "healthcheckPath": "/api/calls",
+    "healthcheckTimeout": 30,
+    "restartPolicyType": "ON_FAILURE",
+    "restartPolicyMaxRetries": 5
+  }
+}

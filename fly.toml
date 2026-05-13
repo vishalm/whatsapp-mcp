@@ -1,0 +1,52 @@
+# fly.io deployment for the WhatsApp bridge.
+#
+# Quick deploy:
+#   fly launch --copy-config --name whatsapp-mcp
+#   fly volumes create whatsapp_store --size 1
+#   fly secrets set ADMIN_USER=admin ADMIN_PASS="<a-strong-password>"
+#   fly deploy
+#
+# After deploy, the admin UI is at https://<your-app>.fly.dev/admin
+# and your webhook URL pattern is https://<your-app>.fly.dev/webhook/{tenant_slug}
+
+app = "whatsapp-mcp"
+primary_region = "iad"   # change to your nearest region
+
+[build]
+  dockerfile = "whatsapp-bridge/Dockerfile"
+
+[env]
+  WHATSAPP_GRAPH_API_VERSION = "v22.0"
+  WHATSAPP_GRAPH_API_BASE = "https://graph.facebook.com"
+
+[[mounts]]
+  source = "whatsapp_store"
+  destination = "/home/app/store"
+
+[[services]]
+  internal_port = 8080
+  protocol = "tcp"
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    handlers = ["http"]
+    port = 80
+    force_https = true
+
+  [[services.ports]]
+    handlers = ["tls", "http"]
+    port = 443
+
+  [services.concurrency]
+    type = "connections"
+    soft_limit = 200
+    hard_limit = 500
+
+  [[services.http_checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+    method = "get"
+    path = "/api/calls"

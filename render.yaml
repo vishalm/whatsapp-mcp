@@ -1,0 +1,33 @@
+# Render Blueprint for WhatsApp MCP bridge.
+#
+# Deploy:
+#   1. Push this repo to GitHub.
+#   2. In Render, "New +" > "Blueprint" > pick your repo.
+#   3. Render reads this file, provisions the service + persistent disk.
+#   4. Set ADMIN_USER / ADMIN_PASS in the dashboard before exposing publicly.
+#
+# Webhook URL after deploy: https://<service-name>.onrender.com/webhook/{tenant_slug}
+
+services:
+  - type: web
+    name: whatsapp-mcp-bridge
+    runtime: docker
+    dockerfilePath: ./whatsapp-bridge/Dockerfile
+    dockerContext: ./whatsapp-bridge
+    plan: starter
+    region: oregon
+    autoDeploy: true
+    healthCheckPath: /api/calls
+    envVars:
+      - key: WHATSAPP_GRAPH_API_VERSION
+        value: v22.0
+      - key: WHATSAPP_GRAPH_API_BASE
+        value: https://graph.facebook.com
+      - key: ADMIN_USER
+        sync: false   # set in dashboard
+      - key: ADMIN_PASS
+        sync: false   # set in dashboard
+    disk:
+      name: whatsapp-store
+      mountPath: /home/app/store
+      sizeGB: 1

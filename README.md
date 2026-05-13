@@ -2,7 +2,8 @@
 
 > An MCP (Model Context Protocol) server that gives any AI assistant — Claude,
 > Cursor, you name it — the power to read your WhatsApp messages **and place
-> Cloud API voice calls**. Multi-tenant. Local-first. One command to run.
+> Cloud API voice calls**. Multi-tenant. Prepaid wallet. Local or hosted.
+> One command to run.
 
 ```
 docker compose --profile tunnel up
@@ -10,6 +11,15 @@ docker compose --profile tunnel up
 
 That's it. Open `http://localhost:8080/admin`, follow the 5-step wizard,
 and you're live.
+
+### Deploy to your own cloud
+
+| Platform | One-line |
+|---|---|
+| **Fly.io** | `fly launch --copy-config --name whatsapp-mcp && fly volumes create whatsapp_store --size 1 && fly deploy` |
+| **Railway** | `railway up` (after `railway link`) |
+| **Render** | Push to GitHub, click **New + > Blueprint**, select this repo |
+| **Docker (any host)** | `docker run -p 8080:8080 -v whatsapp_store:/home/app/store ghcr.io/vishalm/whatsapp-mcp-bridge:latest` |
 
 ---
 
@@ -198,7 +208,74 @@ flowchart TB
 
 ---
 
-## MCP tools (28 total)
+## Prepaid wallet — billing made boring
+
+Each tenant has **one balance**, in dollars. Every metered event debits it:
+
+```mermaid
+flowchart LR
+    msg[Send message] --> debit[Debit wallet]
+    call[Call minute] --> debit
+    ai[AI agent minute] --> debit
+    debit --> ledger[(usage_ledger)]
+    ledger --> dash[Admin: balance + breakdown]
+    topup[Top up bundle] -.-> wallet[(wallets)]
+    debit --> wallet
+```
+
+Default rate card (editable in `/admin/api/rate-card`):
+
+| Service | Unit | Default cost |
+|---|---|---|
+| `whatsapp_text_message` | per message | $0.005 |
+| `whatsapp_call_minute` | per minute  | $0.03 |
+| `openai_realtime_minute` | per minute | $0.12 |
+| `platform_fee_percent` | multiplier | 10% on all of the above |
+
+Top-up bundles, surfaced as the only thing the user sees:
+
+| Bundle | What it buys (default rate) |
+|---|---|
+| **$10**  | ~1,800 messages, or ~300 call minutes, or ~75 AI minutes |
+| **$25**  | ~4,500 messages, or ~755 call minutes, or ~189 AI minutes |
+| **$100** | ~18,000 messages, or ~3,030 call minutes, or ~757 AI minutes |
+
+Real payments (Stripe / Razorpay) drop in behind the same `TopUpWallet`
+function — for now top-ups are recorded as manual credits via the admin
+panel or the `top_up_wallet` MCP tool. See [docs/BILLING.md](docs/BILLING.md).
+
+---
+
+## AI voice agent (OpenAI Realtime)
+
+```mermaid
+sequenceDiagram
+    participant Phone as Customer
+    participant Meta
+    participant Bridge
+    participant MCP
+    participant Media as Media gateway
+    participant OAI as OpenAI Realtime
+
+    Phone->>Meta: places WhatsApp call
+    Meta->>Bridge: webhook call_connect (SDP)
+    MCP->>MCP: answer_with_ai_agent(call_id, system_prompt)
+    MCP->>Media: start AI session
+    Media->>OAI: WebSocket (audio frames)
+    Media->>Bridge: usage records (minutes)
+    Bridge->>Bridge: debit wallet (openai_realtime_minute)
+    Note over Phone,OAI: AI agent and customer talk
+    MCP->>MCP: terminate_call when done
+```
+
+Set `OPENAI_API_KEY` and an optional `WHATSAPP_MEDIA_BRIDGE_URL` (your
+SIP / WebRTC <-> Realtime gateway). The MCP tool `answer_with_ai_agent`
+returns `mode: "preview"` when no media gateway is configured — useful
+for demoing the control plane without actually wiring audio.
+
+---
+
+## MCP tools (33 total)
 
 ### Messaging — 12 tools
 
@@ -239,6 +316,16 @@ Every Calling tool accepts an optional `tenant` slug. Omitted → uses `WHATSAPP
 | `list_calls` | Local call history (filterable per-tenant) |
 | `get_call` | One call's most recent state |
 | `get_call_events` | Chronological webhook events for one call |
+
+### Wallet + AI agent — 5 tools
+
+| Tool | Purpose |
+|---|---|
+| `get_wallet` | Balance + 30-day usage rollup + coverage estimate |
+| `top_up_wallet` | Add credit (manual today, Stripe-ready interface) |
+| `list_wallet_transactions` | Last 200 credit/debit transactions |
+| `answer_with_ai_agent` | Route inbound call audio to OpenAI Realtime API |
+| `get_ai_session` | Status of an active AI voice session |
 
 ---
 

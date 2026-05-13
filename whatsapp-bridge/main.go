@@ -920,6 +920,11 @@ func main() {
 		logger.Warnf("Failed to seed default tenant from env: %v", err)
 	}
 
+	// Initialize billing schema (wallets, usage_ledger, rate_cards).
+	if err := EnsureBillingSchema(messageStore.db); err != nil {
+		logger.Errorf("Failed to ensure billing schema: %v", err)
+	}
+
 	// Register Calling and Admin HTTP routes on the default mux BEFORE
 	// startRESTServer calls ListenAndServe.
 	RegisterCallingRoutes(messageStore.db)
